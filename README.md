@@ -54,8 +54,31 @@ Useful flags:
 | `--limit 50` | classify only the first 50 URLs — cheap dry run on a big site |
 | `--no-classify` | crawl and write the CSV with no API call at all (no key needed) |
 | `--save-pages pages.json` / `--from-pages pages.json` | re-run classification without re-crawling |
+| `--urls-file urls.txt` | skip discovery and classify a supplied URL list — the way past a WAF |
 | `--max-pages`, `--max-depth`, `--delay`, `--ignore-robots` | crawl scope and politeness |
 | `--effort high`, `--model`, `--batch-size`, `--workers` | classification quality/throughput |
+
+### When the site is behind a WAF
+
+Cloudflare and friends answer automated clients with a JS challenge, so a site
+can permit the classifier in `robots.txt` and still block it in practice. The
+tool names this rather than reporting an empty site: it lists the challenged
+requests and stops with a non-zero exit code. Two fixes:
+
+1. **Allowlist the classifier** in the WAF — a rule matching its User-Agent,
+   `funnel-classifier/0.1` — then re-run unchanged. Best result: full titles and
+   meta descriptions.
+2. **Supply the URLs** from the sitemap, Screaming Frog, GSC or the CMS:
+
+   ```bash
+   python -m funnel classify --urls-file urls.txt --out review.csv
+   ```
+
+   One URL per line, or a CSV export's first column (header rows and `#`
+   comments are skipped). Pages that stay blocked are still classified — from
+   the URL path alone, at confidence capped at 0.5, with `blocked by bot
+   challenge` in `fetch_note`. A URL-only draft is thinner but still a usable
+   starting point for review.
 
 ## 2. Review — the override step
 
@@ -155,7 +178,7 @@ change, and the definitions stay readable to a client.
 ## Tests
 
 ```bash
-python -m pytest tests -q      # 34 tests, no network and no API key required
+python -m pytest tests -q      # 41 tests, no network and no API key required
 ```
 
 The Claude call is covered with a stub client (schema shape, batching, prompt
