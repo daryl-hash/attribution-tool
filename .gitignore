@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.pytest_cache/
+.DS_Store
+
+# Client work product — never commit a client's pages or key by accident
+review.csv
+*_review.csv
+channel_funnel_key.yaml
+*_key.yaml
+pages.json
+*_pages.json
+out/
