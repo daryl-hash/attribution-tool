@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
-from . import discovery, keyfile, pages as pages_mod, review, summary
+from . import credentials, discovery, keyfile, pages as pages_mod, review, summary
 from .stages import EXCLUDE, StageDefinitionError, load_stages
 
 log = logging.getLogger("funnel")
@@ -20,6 +21,8 @@ def _configure_logging(verbose: bool) -> None:
         format="%(message)s",
         stream=sys.stderr,
     )
+    # The SDK's transport logs a line per request at INFO; only useful with -v.
+    logging.getLogger("httpx").setLevel(logging.DEBUG if verbose else logging.WARNING)
 
 
 def _domain_from_rows(rows: list[review.ReviewRow]) -> str:
@@ -33,6 +36,15 @@ def _domain_from_rows(rows: list[review.ReviewRow]) -> str:
 def cmd_classify(args: argparse.Namespace) -> int:
     stages = load_stages(args.definitions)
     log.info("stages: %s", ", ".join(stage.name for stage in stages))
+
+    # Checked before the crawl: a missing key should not cost 300 page fetches.
+    if not args.no_classify:
+        try:
+            name, key = credentials.require_api_key()
+        except credentials.MissingKeyError as exc:
+            log.error("%s", exc)
+            return 2
+        log.info("API key: %s (%s)", credentials.mask(key), name)
 
     if args.from_pages:
         fetched = pages_mod.load_pages(args.from_pages)
@@ -216,12 +228,45 @@ def cmd_summary(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_check_key(args: argparse.Namespace) -> int:
+    """Say whether a key is configured, where it came from, and (optionally) whether it works."""
+    name, key = credentials.find_api_key()
+    if not key:
+        log.error("%s", credentials.missing_message())
+        return 2
+
+    from_file = name in getattr(args, "env_file_names", [])
+    source = args.env_file_used if from_file else "the environment"
+    print(f"API key: {credentials.mask(key)}  ({name}, from {source})")
+    if not args.probe:
+        print("Not verified against the API — re-run with --probe to check it works.")
+        return 0
+
+    import anthropic
+
+    try:
+        anthropic.Anthropic().models.list(limit=1)
+    except Exception as exc:  # noqa: BLE001 — any failure is reported, not raised
+        log.error("the key was rejected by the API: %s: %s", type(exc).__name__, exc)
+        return 1
+    print("Verified: the API accepted this key.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="funnel",
         description="Classify a site's pages into funnel stages and build the Channel Funnel Key.",
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="debug logging")
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=None,
+        help="read KEY=value lines from this file before running "
+        "(default: .env in the working directory, then the project root). "
+        "Real environment variables always win.",
+    )
     parser.add_argument(
         "--definitions",
         type=Path,
@@ -292,6 +337,16 @@ def build_parser() -> argparse.ArgumentParser:
     summary_cmd.add_argument("--show", type=int, default=20, help="how many low-confidence rows to list")
     summary_cmd.set_defaults(func=cmd_summary)
 
+    check = subparsers.add_parser(
+        "check-key", help="say whether an Anthropic API key is configured, and where from"
+    )
+    check.add_argument(
+        "--probe",
+        action="store_true",
+        help="also call the API to confirm the key is accepted (no tokens are spent)",
+    )
+    check.set_defaults(func=cmd_check_key)
+
     return parser
 
 
@@ -299,6 +354,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     _configure_logging(args.verbose)
+
+    env_path, loaded = credentials.load_env_file(args.env_file)
+    args.env_file_used = str(env_path) if env_path else ""
+    args.env_file_names = loaded
+    if loaded:
+        log.debug("loaded %s from %s", ", ".join(sorted(loaded)), env_path)
+    elif args.env_file and env_path is None:
+        log.error("--env-file %s does not exist", args.env_file)
+        return 2
+
     try:
         return args.func(args)
     except StageDefinitionError as exc:

@@ -20,10 +20,38 @@ domain ──► sitemap.xml (or nav crawl) ──► title + meta description
 
 ```bash
 pip install -r requirements.txt
-export ANTHROPIC_API_KEY=sk-ant-...      # or copy .env.example to .env
+export ANTHROPIC_API_KEY=sk-ant-...      # or copy .env.example to .env and edit it
 ```
 
 Python 3.11+.
+
+### The API key
+
+The key is read from the environment and never stored by the tool. Three places
+it can come from, in priority order:
+
+1. a real environment variable — `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`
+   if you front the API with a gateway);
+2. a `.env` file in the working directory or the project root — `KEY=value` per
+   line, loaded automatically at startup. `.env` is git-ignored; `.env.example`
+   is the template. A real environment variable always wins over the file, so
+   you can override `.env` for one run without editing it;
+3. `--env-file path/to/other.env` for a key file kept somewhere else.
+
+Confirm what the tool can see before spending a run on it:
+
+```bash
+python -m funnel check-key            # is a key configured, and where from
+python -m funnel check-key --probe    # ...and does the API accept it
+```
+
+`check-key` prints a masked fragment (`sk-ant-api0…1234`), never the whole key,
+and `--probe` lists models rather than sampling, so verifying costs no tokens.
+
+`classify` runs the same check *before* it crawls, so a missing key costs you an
+error message rather than 300 page fetches. The placeholder value from
+`.env.example` counts as missing — it is named as such rather than sent to the
+API. To crawl with no key at all, use `--no-classify`.
 
 ## 1. Classify
 
@@ -57,6 +85,7 @@ Useful flags:
 | `--urls-file urls.txt` | skip discovery and classify a supplied URL list — the way past a WAF |
 | `--max-pages`, `--max-depth`, `--delay`, `--ignore-robots` | crawl scope and politeness |
 | `--effort high`, `--model`, `--batch-size`, `--workers` | classification quality/throughput |
+| `--env-file secrets.env` | read the API key from a file other than `.env` (global flag) |
 
 ### When the site is behind a WAF
 
@@ -178,10 +207,10 @@ change, and the definitions stay readable to a client.
 ## Tests
 
 ```bash
-python -m pytest tests -q      # 41 tests, no network and no API key required
+python -m pytest tests -q      # 54 tests, no network and no API key required
 ```
 
 The Claude call is covered with a stub client (schema shape, batching, prompt
 caching, malformed JSON, missing entries, API failure). Everything else —
 sitemap parsing, HTML extraction, CSV round-trip and override validation, rule
-derivation and key verification — is tested directly.
+derivation and key verification, key discovery and masking — is tested directly.
