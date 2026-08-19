@@ -43,8 +43,14 @@ def cmd_classify(args: argparse.Namespace) -> int:
         notes: list[str] = [f"pages loaded from {args.from_pages}"]
         method = "cached"
     else:
+        if not args.domain and args.urls_file:
+            listed = discovery.read_urls_file(args.urls_file)
+            if not listed:
+                log.error("%s contains no URLs", args.urls_file)
+                return 2
+            args.domain = urlparse(listed[0]).netloc
         if not args.domain:
-            log.error("--domain is required unless --from-pages is given")
+            log.error("--domain is required unless --from-pages or --urls-file is given")
             return 2
         session = discovery.build_session(args.timeout)
         found = discovery.discover(
@@ -55,6 +61,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
             respect_robots=not args.ignore_robots,
             keep_query=args.keep_query,
             timeout=args.timeout,
+            urls_file=args.urls_file,
         )
         domain = urlparse(found.base_url).netloc
         notes = found.notes
@@ -63,11 +70,29 @@ def cmd_classify(args: argparse.Namespace) -> int:
         for note in notes:
             log.info("  note: %s", note)
         if not found.urls:
-            log.error(
-                "no URLs discovered for %s — the site may block automated requests, "
-                "or try --ignore-robots / a larger --max-depth",
-                args.domain,
-            )
+            if found.blocked:
+                log.error(
+                    "%s is behind a bot challenge — %s request(s) were answered with a WAF "
+                    "interstitial rather than a page:",
+                    args.domain, len(found.blocked),
+                )
+                for entry in found.blocked[:5]:
+                    log.error("    %s", entry)
+                log.error(
+                    "This is the site's WAF, not its robots.txt. Two ways forward:\n"
+                    "  1. allowlist the classifier in the WAF — its User-Agent is %r —\n"
+                    "     then re-run this command unchanged; or\n"
+                    "  2. export the URLs (sitemap, Screaming Frog, GSC, the CMS) and pass\n"
+                    "     them with --urls-file urls.txt. Pages that stay blocked are still\n"
+                    "     classified from the URL alone, at capped confidence.",
+                    discovery.USER_AGENT,
+                )
+            else:
+                log.error(
+                    "no URLs discovered for %s — try --ignore-robots, a larger --max-depth, "
+                    "or pass a URL list with --urls-file",
+                    args.domain,
+                )
             return 1
 
         urls = found.urls[: args.limit] if args.limit else found.urls
@@ -227,6 +252,12 @@ def build_parser() -> argparse.ArgumentParser:
     classify.add_argument("--timeout", type=float, default=20.0, help="HTTP timeout in seconds")
     classify.add_argument("--keep-query", action="store_true", help="keep query strings on URLs")
     classify.add_argument("--ignore-robots", action="store_true", help="crawl paths robots.txt disallows")
+    classify.add_argument(
+        "--urls-file",
+        type=Path,
+        help="classify this list of URLs instead of discovering them "
+        "(one per line, or a CSV export's first column) — use when a WAF blocks the crawler",
+    )
     classify.add_argument("--save-pages", type=Path, help="write fetched page signals to JSON")
     classify.add_argument("--from-pages", type=Path, help="reclassify from a saved page JSON, no crawling")
     classify.add_argument(

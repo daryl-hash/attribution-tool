@@ -8,6 +8,7 @@ import re
 import xml.etree.ElementTree as ET
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import urljoin, urlparse, urlunparse
 from urllib.robotparser import RobotFileParser
 
@@ -48,9 +49,10 @@ class Discovery:
 
     base_url: str
     urls: list[str]
-    method: str  # "sitemap" | "crawl" | "sitemap+crawl"
+    method: str  # "sitemap" | "crawl" | "urls-file"
     sitemaps_seen: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    blocked: list[str] = field(default_factory=list)  # requests a WAF challenged
 
 
 def build_session(timeout: float = 20.0) -> requests.Session:
@@ -60,7 +62,32 @@ def build_session(timeout: float = 20.0) -> requests.Session:
     return session
 
 
-def _get(session: requests.Session, url: str, timeout: float = 20.0) -> requests.Response | None:
+def looks_like_bot_challenge(response: requests.Response) -> bool:
+    """Is this a WAF interstitial rather than the page we asked for?
+
+    Cloudflare, Akamai and friends answer automated clients with a JS challenge.
+    Worth naming explicitly: it is a very different problem from a 404, and the
+    fix is a WAF allowlist, not a different crawler setting.
+    """
+    if response.status_code not in (401, 403, 429, 503):
+        return False
+    headers = {key.lower(): value.lower() for key, value in response.headers.items()}
+    if "cf-mitigated" in headers or "x-akamai-transformed" in headers:
+        return True
+    if "cloudflare" in headers.get("server", ""):
+        return True
+    body = response.text[:4000].lower() if "html" in headers.get("content-type", "") else ""
+    markers = ("just a moment", "checking your browser", "enable javascript and cookies",
+               "attention required", "access denied", "captcha")
+    return any(marker in body for marker in markers)
+
+
+def _get(
+    session: requests.Session,
+    url: str,
+    timeout: float = 20.0,
+    blocked: list[str] | None = None,
+) -> requests.Response | None:
     try:
         response = session.get(url, timeout=timeout, allow_redirects=True)
     except requests.RequestException as exc:
@@ -68,11 +95,18 @@ def _get(session: requests.Session, url: str, timeout: float = 20.0) -> requests
         return None
     if response.status_code >= 400:
         log.debug("GET %s → HTTP %s", url, response.status_code)
+        if blocked is not None and looks_like_bot_challenge(response):
+            blocked.append(f"{url} → HTTP {response.status_code}")
         return None
     return response
 
 
-def normalise_base_url(domain: str, session: requests.Session, timeout: float = 20.0) -> str:
+def normalise_base_url(
+    domain: str,
+    session: requests.Session,
+    timeout: float = 20.0,
+    blocked: list[str] | None = None,
+) -> str:
     """Turn 'example.com' into the URL the site actually answers on."""
     domain = domain.strip()
     if "://" in domain:
@@ -82,7 +116,7 @@ def normalise_base_url(domain: str, session: requests.Session, timeout: float = 
         candidates = [f"https://{bare}", f"http://{bare}"]
 
     for candidate in candidates:
-        response = _get(session, candidate, timeout=timeout)
+        response = _get(session, candidate, timeout=timeout, blocked=blocked)
         if response is not None:
             parsed = urlparse(response.url)
             return urlunparse((parsed.scheme, parsed.netloc, "", "", "", ""))
@@ -130,8 +164,13 @@ def is_page_url(url: str) -> bool:
     return not path.endswith(NON_PAGE_SUFFIXES)
 
 
-def sitemaps_from_robots(base_url: str, session: requests.Session, timeout: float = 20.0) -> list[str]:
-    response = _get(session, urljoin(base_url, "/robots.txt"), timeout=timeout)
+def sitemaps_from_robots(
+    base_url: str,
+    session: requests.Session,
+    timeout: float = 20.0,
+    blocked: list[str] | None = None,
+) -> list[str]:
+    response = _get(session, urljoin(base_url, "/robots.txt"), timeout=timeout, blocked=blocked)
     if response is None:
         return []
     found = []
@@ -177,6 +216,7 @@ def collect_sitemap_urls(
     max_pages: int,
     max_sitemaps: int = 50,
     timeout: float = 20.0,
+    blocked: list[str] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Walk sitemaps (and sitemap indexes) breadth-first. Returns (urls, sitemaps seen)."""
     queue = deque(sitemap_urls)
@@ -190,7 +230,7 @@ def collect_sitemap_urls(
             continue
         seen_sitemaps.add(sitemap_url)
 
-        response = _get(session, sitemap_url, timeout=timeout)
+        response = _get(session, sitemap_url, timeout=timeout, blocked=blocked)
         if response is None:
             continue
         visited_order.append(sitemap_url)
@@ -210,6 +250,7 @@ def crawl_nav_links(
     max_depth: int = 2,
     respect_robots: bool = True,
     timeout: float = 20.0,
+    blocked: list[str] | None = None,
 ) -> list[str]:
     """Fallback discovery: breadth-first walk of internal links from the homepage.
 
@@ -242,7 +283,7 @@ def crawl_nav_links(
         url, depth = queue.popleft()
         if not allowed(url):
             continue
-        response = _get(session, url, timeout=timeout)
+        response = _get(session, url, timeout=timeout, blocked=blocked)
         if response is None or "html" not in response.headers.get("Content-Type", "").lower():
             continue
         found.append(url)
@@ -270,6 +311,25 @@ def crawl_nav_links(
     return found
 
 
+def read_urls_file(path: Path | str) -> list[str]:
+    """Read a newline-delimited URL list. Blank lines and # comments are ignored.
+
+    Accepts a bare CSV first column too, so a Screaming Frog or GSC export can be
+    handed over unedited.
+    """
+    lines = Path(path).read_text(encoding="utf-8-sig").splitlines()
+    urls = []
+    for line in lines:
+        candidate = line.split(",")[0].strip().strip('"')
+        if not candidate or candidate.startswith("#"):
+            continue
+        if candidate.lower() in ("url", "address"):  # export header row
+            continue
+        if "://" in candidate:
+            urls.append(candidate)
+    return urls
+
+
 def discover(
     domain: str,
     *,
@@ -279,31 +339,50 @@ def discover(
     respect_robots: bool = True,
     keep_query: bool = False,
     timeout: float = 20.0,
+    urls_file: Path | str | None = None,
 ) -> Discovery:
-    """Discover a site's page URLs: sitemap.xml first, nav crawl if that fails."""
+    """Discover a site's page URLs: sitemap.xml first, nav crawl if that fails.
+
+    `urls_file` skips discovery entirely and uses a supplied list — the way in
+    when a WAF blocks the crawler but the client can export their URLs.
+    """
     session = session or build_session(timeout)
-    base_url = normalise_base_url(domain, session, timeout=timeout)
+    blocked: list[str] = []
+    base_url = normalise_base_url(domain, session, timeout=timeout, blocked=blocked)
     notes: list[str] = []
+    sitemaps_seen: list[str] = []
 
-    sitemap_candidates = sitemaps_from_robots(base_url, session, timeout=timeout)
-    if sitemap_candidates:
-        notes.append(f"robots.txt advertised {len(sitemap_candidates)} sitemap(s)")
-    sitemap_candidates += [urljoin(base_url, path) for path in COMMON_SITEMAP_PATHS]
+    if urls_file:
+        raw_urls = read_urls_file(urls_file)
+        method = "urls-file"
+        notes.append(f"{len(raw_urls)} URL(s) read from {urls_file} — no discovery crawl")
+    else:
+        sitemap_candidates = sitemaps_from_robots(base_url, session, timeout=timeout, blocked=blocked)
+        if sitemap_candidates:
+            notes.append(f"robots.txt advertised {len(sitemap_candidates)} sitemap(s)")
+        sitemap_candidates += [urljoin(base_url, path) for path in COMMON_SITEMAP_PATHS]
 
-    raw_urls, sitemaps_seen = collect_sitemap_urls(
-        session, sitemap_candidates, max_pages=max_pages * 4, timeout=timeout
-    )
-    method = "sitemap"
-    if not raw_urls:
-        notes.append("no usable sitemap found — fell back to crawling nav links")
-        method = "crawl"
-        raw_urls = crawl_nav_links(
-            session,
-            base_url,
-            max_pages=max_pages,
-            max_depth=max_depth,
-            respect_robots=respect_robots,
-            timeout=timeout,
+        raw_urls, sitemaps_seen = collect_sitemap_urls(
+            session, sitemap_candidates, max_pages=max_pages * 4, timeout=timeout, blocked=blocked
+        )
+        method = "sitemap"
+        if not raw_urls:
+            notes.append("no usable sitemap found — fell back to crawling nav links")
+            method = "crawl"
+            raw_urls = crawl_nav_links(
+                session,
+                base_url,
+                max_pages=max_pages,
+                max_depth=max_depth,
+                respect_robots=respect_robots,
+                timeout=timeout,
+                blocked=blocked,
+            )
+
+    if blocked:
+        notes.append(
+            f"{len(blocked)} request(s) answered with a bot challenge — the site's WAF is "
+            "blocking automated requests"
         )
 
     urls: list[str] = []
@@ -339,4 +418,5 @@ def discover(
         method=method,
         sitemaps_seen=sitemaps_seen,
         notes=notes,
+        blocked=blocked,
     )

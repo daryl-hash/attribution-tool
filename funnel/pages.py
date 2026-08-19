@@ -13,7 +13,7 @@ from pathlib import Path
 import requests
 from bs4 import BeautifulSoup
 
-from .discovery import build_session
+from .discovery import build_session, looks_like_bot_challenge
 
 log = logging.getLogger(__name__)
 
@@ -83,6 +83,12 @@ def fetch_page(session: requests.Session, url: str, *, timeout: float = 20.0, de
         return Page(url=url, error=f"request failed: {exc.__class__.__name__}")
 
     if response.status_code >= 400:
+        if looks_like_bot_challenge(response):
+            return Page(
+                url=url,
+                status=response.status_code,
+                error=f"blocked by bot challenge (HTTP {response.status_code})",
+            )
         return Page(url=url, status=response.status_code, error=f"HTTP {response.status_code}")
     if "html" not in response.headers.get("Content-Type", "").lower():
         return Page(url=url, status=response.status_code, error="not an HTML page")
